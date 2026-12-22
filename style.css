@@ -1,26 +1,133 @@
 :root {
   color-scheme: light dark;
+  --bg: light-dark(#fbfaf8, #181716);
+  --surface: light-dark(#efece6, #272523);
+  --text: light-dark(#23201c, #ece8e1);
+  --muted: light-dark(#6a635a, #a69e93);
+  --line: light-dark(#d9d3c9, #3b3834);
+  --accent: light-dark(#b23c17, #f08a62);
+  --on-accent: light-dark(#fff, #221006);
+  --error: light-dark(#a11f1f, #ff9b93);
 }
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
 
 body {
   margin: 0;
-  min-height: 100vh;
-  display: grid;
-  place-items: center;
-  font: 1.125rem/1.6 system-ui, sans-serif;
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  font: 1rem/1.55 system-ui, sans-serif;
 }
 
-main {
-  max-width: 40rem;
-  padding: 1.5rem;
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+button {
+  min-height: 2.75rem;
+  padding: 0 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: transparent;
+  white-space: nowrap;
+  cursor: pointer;
+}
+button:hover { background: var(--surface); }
+button:disabled { opacity: 0.5; cursor: default; }
+.primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+.primary:hover { background: var(--accent); filter: brightness(1.08); }
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid var(--line);
+}
+h1 { margin: 0; font-size: 1.1rem; }
+.actions { display: flex; gap: 0.5rem; margin-left: auto; }
+select {
+  min-width: 0;
+  max-width: 22rem;
+  height: 2.75rem;
+  padding: 0 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--bg);
 }
 
-h1 {
-  margin: 0 0 0.5rem;
-  font-size: clamp(1.75rem, 6vw, 3rem);
-  line-height: 1.15;
+main { flex: 1; overflow-y: auto; overscroll-behavior: contain; }
+#chat, #key-form { max-width: 46rem; margin: 0 auto; padding: 1.5rem 1rem; }
+#empty { margin: 20vh 0 0; text-align: center; color: var(--muted); }
+
+#key-form { max-width: 30rem; padding-top: 10vh; }
+#key-form h2 { margin: 0; font-size: 1.6rem; }
+#key-form label { display: block; margin-bottom: 0.35rem; }
+#key-form .check { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.75rem; }
+#key {
+  width: 100%;
+  height: 2.75rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--bg);
+}
+.check input { width: 1.1rem; height: 1.1rem; accent-color: var(--accent); }
+.note { color: var(--muted); font-size: 0.9rem; }
+.row { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.error { color: var(--error); overflow-wrap: anywhere; }
+
+.message { margin-bottom: 1.5rem; overflow-wrap: anywhere; }
+.user {
+  width: fit-content;
+  max-width: 85%;
+  margin-left: auto;
+  padding: 0.6rem 0.9rem;
+  border-radius: 0.9rem;
+  background: var(--surface);
+  white-space: pre-wrap;
+}
+.assistant .body > :first-child { margin-top: 0; }
+.assistant .body > :last-child { margin-bottom: 0; }
+.assistant h3 { margin: 1.25rem 0 0.4rem; font-size: 1.1rem; }
+.assistant p { white-space: pre-wrap; }
+.assistant code { padding: 0.1em 0.3em; border-radius: 0.25rem; background: var(--surface); font: 0.9em/1.5 ui-monospace, monospace; }
+.assistant pre { overflow-x: auto; padding: 0.9rem; border-radius: 0.5rem; background: var(--surface); }
+.assistant pre code { padding: 0; background: none; }
+.assistant details { margin-bottom: 0.75rem; color: var(--muted); font-size: 0.9rem; }
+.assistant details div { white-space: pre-wrap; }
+summary { cursor: pointer; }
+.waiting { color: var(--muted); }
+
+#composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+  width: 100%;
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 0.5rem 1rem max(1rem, env(safe-area-inset-bottom));
+}
+textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.75rem;
+  max-height: 12rem;
+  padding: 0.6rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--bg);
+  resize: none;
 }
 
-p {
-  margin: 0;
+.sr { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
+
+@media (max-width: 34rem) {
+  header { flex-wrap: wrap; }
+  select { order: 1; width: 100%; max-width: none; }
 }
