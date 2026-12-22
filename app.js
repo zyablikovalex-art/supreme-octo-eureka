@@ -1,7 +1,7 @@
 'use strict';
 
 const API = 'https://api.groq.com/openai/v1';
-const PREFERRED_MODEL = 'openai/gpt-oss-120b';
+const PREFERRED_MODEL = /^qwen\//i;
 // The models endpoint also lists speech, moderation and similar models.
 const NOT_CHAT = /whisper|tts|orpheus|guard|embed/i;
 const KEY = 'groq-chat:key';
@@ -246,7 +246,10 @@ function showView(view, error = '') {
 function fillModels(ids) {
   const saved = localStorage.getItem(MODEL);
   ui.model.replaceChildren(...ids.map((id) => new Option(id, id)));
-  ui.model.value = [saved, PREFERRED_MODEL].find((id) => ids.includes(id)) || ids[0];
+  // Numeric sorting puts the newest version last: qwen3-32b, qwen3.6-27b, qwen3.8-27b.
+  const preferred = ids.filter((id) => PREFERRED_MODEL.test(id))
+    .sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1);
+  ui.model.value = ids.includes(saved) ? saved : preferred || ids[0];
 }
 
 function forgetKey() {
