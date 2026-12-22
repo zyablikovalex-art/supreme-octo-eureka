@@ -5,49 +5,86 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src https://api.groq.com; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
-  <title>Чат с моделями Groq</title>
+  <title>Договоры: три агента</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="style.css">
-  <script src="app.js" defer></script>
+  <link rel="stylesheet" href="style.css?v=2">
+  <script type="module" src="app.js?v=2"></script>
 </head>
 <body>
   <header>
-    <h1>Чат</h1>
-    <select id="model" aria-label="Модель" hidden></select>
-    <div class="actions">
-      <button id="new-chat" type="button" hidden>Новый чат</button>
-      <button id="change-key" type="button" hidden>Ключ</button>
-    </div>
+    <h1>Договоры</h1>
+    <nav id="actions" hidden>
+      <button id="new-chat" type="button">Новый чат</button>
+      <button id="open-seller" type="button">Мои реквизиты</button>
+      <button id="open-keys" type="button">Ключи</button>
+    </nav>
   </header>
 
-  <main id="scroll">
-    <form id="key-form" hidden>
-      <h2>Подключите Groq</h2>
-      <p>Нужен ваш ключ API. Его можно создать на <a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">console.groq.com/keys</a>.</p>
-      <label for="key">Ключ API</label>
-      <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="gsk_…" required>
-      <label class="check"><input id="remember" type="checkbox"> Запомнить на этом устройстве</label>
-      <p class="note">Ключ хранится только в вашем браузере и отправляется только в Groq. Без галочки он забудется, когда вы закроете вкладку.</p>
-      <p id="key-error" class="error" role="alert" hidden></p>
+  <form id="key-form" class="setup" hidden>
+    <h2>Ключи трёх агентов</h2>
+    <p>У каждого агента свой ключ Groq. Создать ключи можно на <a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">console.groq.com/keys</a>.</p>
+    <label>Агент 1, основной<input name="key" type="password" autocomplete="off" spellcheck="false" placeholder="gsk_…" required></label>
+    <label>Агент 2, поисковик<input name="key" type="password" autocomplete="off" spellcheck="false" placeholder="gsk_…" required></label>
+    <label>Агент 3, документы<input name="key" type="password" autocomplete="off" spellcheck="false" placeholder="gsk_…" required></label>
+    <label class="check"><input id="remember" type="checkbox"> Запомнить на этом устройстве</label>
+    <p class="note">Ключи хранятся только в вашем браузере и отправляются только в Groq. Без галочки они забудутся, когда вы закроете вкладку.</p>
+    <p id="key-error" class="error" role="alert" hidden></p>
+    <div class="row">
+      <button class="primary" type="submit">Подключить</button>
+      <button id="cancel-keys" type="button" hidden>Отмена</button>
+      <button id="forget-keys" type="button" hidden>Удалить ключи</button>
+    </div>
+  </form>
+
+  <div id="workspace" hidden>
+    <div id="tabs">
+      <button type="button" data-tab="chat" aria-pressed="true">Чат</button>
+      <button type="button" data-tab="agents" aria-pressed="false">Агенты</button>
+    </div>
+    <main id="chat">
+      <div id="scroll">
+        <div id="empty">
+          <h2>Кому и что продаёте?</h2>
+          <p>Напишите ИНН покупателя, товар, количество и цену. Агенты найдут реквизиты и подготовят договор-оферту.</p>
+          <button id="example" type="button">Вставить пример</button>
+        </div>
+        <div id="messages"></div>
+        <div id="chat-error" class="error" role="alert" hidden><span></span> <button id="retry" type="button">Повторить</button></div>
+      </div>
+      <form id="composer">
+        <textarea id="input" rows="1" aria-label="Сообщение" placeholder="Сообщение"></textarea>
+        <button id="send" class="primary" type="submit">Отправить</button>
+      </form>
+    </main>
+    <aside aria-label="Работа агентов"><ol id="agents"></ol></aside>
+  </div>
+  <p id="status" class="sr" role="status"></p>
+
+  <dialog id="seller-dialog">
+    <form id="seller-form" class="setup">
+      <h2>Мои реквизиты</h2>
+      <p class="note">Подставляются в договор как реквизиты продавца. Хранятся в этом браузере и агентам не передаются.</p>
+      <label>Наименование<input name="name" placeholder="ИП Иванов Иван Иванович"></label>
+      <label>ИНН<input name="inn" inputmode="numeric"></label>
+      <label>ОГРН или ОГРНИП<input name="ogrn" inputmode="numeric"></label>
+      <label>Адрес<input name="address"></label>
+      <label>Банковские реквизиты<textarea name="bank" rows="3" placeholder="Р/с, банк, БИК, к/с"></textarea></label>
+      <label>Телефон и почта<input name="contacts"></label>
+      <label>НДС<input name="tax" placeholder="не облагается (УСН)"></label>
       <div class="row">
-        <button class="primary" type="submit">Подключить</button>
-        <button id="forget-key" type="button" hidden>Удалить ключ</button>
-        <button id="cancel-key" type="button" hidden>Отмена</button>
+        <button class="primary" type="submit">Сохранить</button>
+        <button id="cancel-seller" type="button">Отмена</button>
       </div>
     </form>
-    <section id="chat" hidden>
-      <p id="empty">Напишите сообщение, чтобы начать разговор.</p>
-      <div id="messages"></div>
-      <div id="chat-error" class="error" role="alert" hidden>
-        <span></span> <button id="retry" type="button">Повторить</button>
-      </div>
-    </section>
-  </main>
+  </dialog>
 
-  <form id="composer" hidden>
-    <textarea id="input" rows="1" aria-label="Сообщение" placeholder="Сообщение"></textarea>
-    <button id="send" class="primary" type="submit">Отправить</button>
-  </form>
-  <p id="status" class="sr" role="status"></p>
+  <dialog id="doc-dialog" aria-label="Договор">
+    <div class="toolbar">
+      <button id="download" class="primary" type="button">Скачать для Word</button>
+      <button id="print" type="button">Печать или PDF</button>
+      <button id="close-doc" type="button">Закрыть</button>
+    </div>
+    <div id="document"></div>
+  </dialog>
 </body>
 </html>

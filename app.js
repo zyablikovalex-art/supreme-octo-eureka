@@ -1,408 +1,394 @@
-'use strict';
+import { listModels } from './groq.js';
+import { el, buildContract, wordFile, missingFields, formatTotal } from './contract.js';
+import { AGENTS, pickModels, runManager, runSearcher, runWriter } from './agents.js';
 
-const API = 'https://api.groq.com/openai/v1';
-const PREFERRED_MODEL = /^qwen\//i;
-// The models endpoint also lists speech, moderation and similar models.
-const NOT_CHAT = /whisper|tts|orpheus|guard|embed/i;
-const KEY = 'groq-chat:key';
-const MODEL = 'groq-chat:model';
-const HISTORY = 'groq-chat:history';
+const STORE = { keys: 'contract-agents:keys', seller: 'contract-agents:seller', state: 'contract-agents:state' };
+const EXAMPLE = 'Подготовь договор для покупателя с ИНН 7736207543: 10 офисных кресел по 8 500 руб. Предоплата 100% в течение 5 рабочих дней, доставка нашим транспортом за 14 дней, оферта действует 10 дней.';
+const STATUS = { idle: 'Ждёт', running: 'Думает', done: 'Готово', error: 'Ошибка', stopped: 'Остановлен' };
 
 const $ = (id) => document.getElementById(id);
-const ui = {
-  model: $('model'), newChat: $('new-chat'), changeKey: $('change-key'), scroll: $('scroll'),
-  keyForm: $('key-form'), key: $('key'), remember: $('remember'), keyError: $('key-error'),
-  forgetKey: $('forget-key'), cancelKey: $('cancel-key'), chat: $('chat'), empty: $('empty'),
-  messages: $('messages'), chatError: $('chat-error'), retry: $('retry'),
-  composer: $('composer'), input: $('input'), send: $('send'), status: $('status'),
+const read = (storage, name) => {
+  try { return JSON.parse(storage.getItem(name)); } catch { return null; }
+};
+const write = (name, value) => {
+  // If storage is full the app still works, it just won't survive a reload.
+  try { localStorage.setItem(name, JSON.stringify(value)); } catch { /* see above */ }
 };
 
-let key = localStorage.getItem(KEY) || sessionStorage.getItem(KEY) || '';
-let history = loadHistory();
-let controller = null; // set while a reply is streaming
+const freshAgents = () => AGENTS.map(() => ({ status: 'idle', reasoning: '', steps: [], handoff: null }));
+const freshState = () => ({ messages: [], agents: freshAgents(), stage: null, task: null, buyer: null, contract: null });
 
-function loadHistory() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(HISTORY));
-    return Array.isArray(saved) ? saved : [];
-  } catch {
-    return [];
+let keys = read(localStorage, STORE.keys) || read(sessionStorage, STORE.keys);
+let seller = read(localStorage, STORE.seller) || {};
+let state = read(localStorage, STORE.state) || freshState();
+let models = [];
+let controller = null; // set while agents are working
+let waiting = 0;
+
+for (const agent of state.agents) if (agent.status === 'running') agent.status = 'stopped';
+const save = () => write(STORE.state, state);
+
+/* ---------- Agents widget ---------- */
+
+const cards = AGENTS.map((agent) => {
+  const card = el('li', '', 'agent');
+  const head = el('div', '', 'agent-head');
+  const title = el('div');
+  const model = el('p', '', 'note');
+  title.append(el('h2', agent.name), el('p', agent.role), model);
+  const badge = el('span', '', 'badge');
+  head.append(title, badge);
+  const thoughts = el('div', '', 'thoughts');
+  thoughts.tabIndex = 0;
+  thoughts.setAttribute('role', 'region');
+  thoughts.setAttribute('aria-label', `Размышления: ${agent.name}`);
+  const steps = el('ul', '', 'steps');
+  const handoff = el('div', '', 'handoff');
+  card.append(head, thoughts, steps, handoff);
+  $('agents').append(card);
+  return { card, model, badge, thoughts, steps, handoff };
+});
+
+function drawAgent(index) {
+  const agent = state.agents[index];
+  const view = cards[index];
+  const wait = agent.status === 'running' && waiting;
+  view.card.dataset.status = agent.status;
+  view.model.textContent = models[index] || '';
+  view.badge.textContent = wait ? `Лимит Groq, ещё ${waiting} с` : STATUS[agent.status];
+  view.thoughts.hidden = !agent.reasoning;
+  if (view.thoughts.textContent !== agent.reasoning) {
+    const follow = view.thoughts.scrollHeight - view.thoughts.scrollTop - view.thoughts.clientHeight < 40;
+    view.thoughts.textContent = agent.reasoning;
+    if (follow) view.thoughts.scrollTop = view.thoughts.scrollHeight;
+  }
+  view.steps.hidden = !agent.steps.length;
+  view.steps.replaceChildren(...agent.steps.map((step) => el('li', step)));
+  view.handoff.hidden = !agent.handoff;
+  view.handoff.replaceChildren();
+  if (agent.handoff) {
+    view.handoff.append(el('p', agent.handoff.title, 'strong'), ...agent.handoff.lines.map((line) => el('p', line)));
   }
 }
 
-function saveHistory() {
-  try {
-    localStorage.setItem(HISTORY, JSON.stringify(history));
-  } catch {
-    // Storage is full: the chat still works, it just won't survive a reload.
-  }
-}
+const drawAgents = () => cards.forEach((_, index) => drawAgent(index));
 
-/* ---------- API ---------- */
-
-async function request(path, apiKey, options = {}) {
-  let response;
-  try {
-    response = await fetch(API + path, {
-      ...options,
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-    });
-  } catch (error) {
-    if (error.name === 'AbortError') throw error;
-    throw new Error('Не удалось связаться с Groq. Проверьте интернет, VPN и блокировщики.');
-  }
-  if (response.ok) return response;
-
-  const detail = (await response.json().catch(() => null))?.error?.message || '';
-  const messages = {
-    401: 'Groq не принял ключ. Проверьте его или создайте новый.',
-    413: 'Разговор слишком длинный для этой модели. Начните новый чат или выберите другую модель.',
-    429: 'Достигнут лимит запросов Groq. Подождите немного и повторите.',
-  };
-  const error = new Error([messages[response.status] || `Ошибка Groq (${response.status}).`, detail].join(' ').trim());
-  error.status = response.status;
-  throw error;
-}
-
-async function fetchModels(apiKey) {
-  const { data } = await (await request('/models', apiKey)).json();
-  return data
-    .filter((model) => model.active !== false && !NOT_CHAT.test(model.id))
-    .map((model) => model.id)
-    .sort();
-}
-
-async function* streamReply(model, messages, signal) {
-  const response = await request('/chat/completions', key, {
-    method: 'POST',
-    signal,
-    body: JSON.stringify({ model, messages, stream: true }),
-  });
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = '';
-  while (true) {
-    const { value, done } = await reader.read();
-    buffer += done ? '\n' : value;
-    const lines = buffer.split('\n');
-    buffer = lines.pop();
-    for (const line of lines) {
-      if (!line.startsWith('data:')) continue;
-      const data = line.slice(5).trim();
-      if (data === '[DONE]') return;
-      const event = JSON.parse(data);
-      if (event.error) throw new Error(`Ошибка Groq. ${event.error.message || ''}`.trim());
-      const delta = event.choices?.[0]?.delta;
-      if (delta) yield delta;
-    }
-    if (done) return;
-  }
-}
-
-/* ---------- Rendering: model output only ever becomes text nodes ---------- */
-
-function el(tag, text, className) {
-  const node = document.createElement(tag);
-  if (text) node.textContent = text;
-  if (className) node.className = className;
-  return node;
-}
-
-function appendInline(parent, text) {
-  const pattern = /`([^`\n]+)`|\*\*(.+?)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
-  let last = 0;
-  for (const match of text.matchAll(pattern)) {
-    parent.append(text.slice(last, match.index));
-    if (match[1]) parent.append(el('code', match[1]));
-    else if (match[2]) parent.append(el('strong', match[2]));
-    else {
-      const link = el('a', match[3]);
-      link.href = match[4];
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      parent.append(link);
-    }
-    last = match.index + match[0].length;
-  }
-  parent.append(text.slice(last));
-  return parent;
-}
-
-function renderMarkdown(source) {
-  const out = document.createDocumentFragment();
-  let paragraph = [];
-  let list = null;
-  let code = null;
-  const flush = () => {
-    if (paragraph.length) out.append(appendInline(el('p'), paragraph.join('\n')));
-    paragraph = [];
-  };
-
-  for (const line of source.split('\n')) {
-    if (code) {
-      if (/^\s*```\s*$/.test(line)) code = null;
-      else code.append(line + '\n');
-      continue;
-    }
-    const heading = line.match(/^#{1,6}\s+(.+)/);
-    const item = line.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.+)/);
-    if (item) {
-      flush();
-      const tag = item[1] ? 'OL' : 'UL';
-      if (list?.tagName !== tag) {
-        list = el(tag);
-        if (item[1]) list.start = Number(item[1]);
-        out.append(list);
-      }
-      list.append(appendInline(el('li'), item[2]));
-      continue;
-    }
-    if (!line.trim()) {
-      flush(); // a list may continue after a blank line
-      continue;
-    }
-    list = null;
-    if (/^\s*```/.test(line)) {
-      flush();
-      code = el('code');
-      const pre = el('pre');
-      pre.append(code);
-      out.append(pre);
-    } else if (heading) {
-      flush();
-      out.append(appendInline(el('h3'), heading[1]));
-    } else {
-      paragraph.push(line);
-    }
-  }
-  flush();
-  return out;
-}
-
-// Some models send reasoning inline as <think>…</think> instead of a separate field.
-function splitReasoning(message) {
-  const match = message.content.match(/^\s*<think>([\s\S]*?)(?:<\/think>|$)/);
-  if (!match) return { reasoning: message.reasoning || '', content: message.content };
-  return { reasoning: match[1].trim(), content: message.content.slice(match[0].length).trim() };
-}
+/* ---------- Chat ---------- */
 
 function messageNode(message) {
-  if (message.role === 'user') return el('div', message.content, 'message user');
-  const node = el('div', '', 'message assistant');
-  updateAssistant(node, message);
+  const node = el('div', message.content, `message ${message.role}`);
+  if (message.url) {
+    const link = el('a', 'Карточка покупателя на rusprofile');
+    link.href = message.url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    node.append(el('br'), link);
+  }
+  if (message.contract) {
+    const button = el('button', 'Открыть договор', 'primary');
+    button.type = 'button';
+    button.addEventListener('click', () => openDocument(message.contract));
+    const row = el('div', '', 'row');
+    row.append(button);
+    node.append(row);
+  }
   return node;
 }
 
-function updateAssistant(node, message, streaming = false) {
-  const { reasoning, content } = splitReasoning(message);
-  const open = node.querySelector('details')?.open;
-  node.replaceChildren();
-  if (reasoning) {
-    const details = el('details');
-    details.open = Boolean(open);
-    details.append(el('summary', 'Рассуждения'), el('div', reasoning));
-    node.append(details);
-  }
-  const body = el('div', '', 'body');
-  if (content) body.append(renderMarkdown(content));
-  else if (streaming) body.append(el('p', 'Думает…', 'waiting'));
-  node.append(body);
+function drawChat() {
+  $('messages').replaceChildren(...state.messages.map(messageNode));
+  $('empty').hidden = state.messages.length > 0;
+  $('chat-error').hidden = true;
+  if (state.stage !== null && !controller) showError('Работа не завершена.');
+  $('scroll').scrollTop = $('scroll').scrollHeight;
 }
 
-function renderChat() {
-  ui.messages.replaceChildren(...history.map(messageNode));
-  ui.empty.hidden = history.length > 0;
-  // A trailing user message means its reply failed or the page was closed mid-way.
-  if (history.at(-1)?.role === 'user' && !controller) showChatError('Ответ не получен.');
-  else ui.chatError.hidden = true;
-  ui.scroll.scrollTop = ui.scroll.scrollHeight;
+function say(role, content, extra = {}) {
+  state.messages.push({ role, content, ...extra });
+  save();
+  drawChat();
 }
 
-function showChatError(text) {
-  ui.chatError.querySelector('span').textContent = text;
-  ui.retry.hidden = history.at(-1)?.role !== 'user';
-  ui.chatError.hidden = false;
-  ui.scroll.scrollTop = ui.scroll.scrollHeight;
+function showError(message) {
+  $('chat-error').querySelector('span').textContent = message;
+  $('chat-error').hidden = false;
+  $('scroll').scrollTop = $('scroll').scrollHeight;
 }
 
-/* ---------- Views ---------- */
+/* ---------- Pipeline: state.stage is the agent to run next, or null ---------- */
 
-function showView(view, error = '') {
-  const chat = view === 'chat';
-  for (const node of [ui.chat, ui.composer, ui.model, ui.newChat, ui.changeKey]) node.hidden = !chat;
-  ui.keyForm.hidden = chat;
-  ui.keyError.textContent = error;
-  ui.keyError.hidden = !error;
-  if (chat) {
-    renderChat();
-    ui.input.focus();
-  } else {
-    ui.forgetKey.hidden = !key;
-    ui.cancelKey.hidden = !key || ui.model.options.length === 0;
-    ui.remember.checked = Boolean(localStorage.getItem(KEY));
-    ui.key.focus();
-  }
-}
-
-function fillModels(ids) {
-  const saved = localStorage.getItem(MODEL);
-  ui.model.replaceChildren(...ids.map((id) => new Option(id, id)));
-  // Numeric sorting puts the newest version last: qwen3-32b, qwen3.6-27b, qwen3.8-27b.
-  const preferred = ids.filter((id) => PREFERRED_MODEL.test(id))
-    .sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1);
-  ui.model.value = ids.includes(saved) ? saved : preferred || ids[0];
-}
-
-function forgetKey() {
-  key = '';
-  localStorage.removeItem(KEY);
-  sessionStorage.removeItem(KEY);
-}
-
-async function connect(candidate) {
-  const ids = await fetchModels(candidate);
-  if (!ids.length) throw new Error('У этого ключа нет доступных моделей для чата.');
-  fillModels(ids);
-}
-
-/* ---------- Sending ---------- */
-
-async function reply() {
-  controller = new AbortController();
-  const message = { role: 'assistant', content: '', reasoning: '' };
-  const outgoing = history.map((item) => ({
-    role: item.role,
-    content: item.role === 'assistant' ? splitReasoning(item).content : item.content,
-  })).filter((item) => item.content);
-  const node = messageNode(message);
+async function runAgent(index, work) {
+  const agent = Object.assign(state.agents[index], { status: 'running', reasoning: '', steps: [], handoff: null });
   let frame = 0;
-  let failure = null;
-
-  const draw = () => {
-    frame = 0;
-    const atBottom = ui.scroll.scrollHeight - ui.scroll.scrollTop - ui.scroll.clientHeight < 80;
-    updateAssistant(node, message, true);
-    if (atBottom) ui.scroll.scrollTop = ui.scroll.scrollHeight;
-  };
-
-  ui.chatError.hidden = true;
-  ui.empty.hidden = true;
-  ui.messages.append(node);
-  updateAssistant(node, message, true);
-  ui.scroll.scrollTop = ui.scroll.scrollHeight;
-  ui.send.textContent = 'Стоп';
-  ui.status.textContent = 'Модель отвечает';
-  for (const control of [ui.model, ui.newChat, ui.changeKey]) control.disabled = true;
-
+  const redraw = () => { frame ||= requestAnimationFrame(() => { frame = 0; drawAgent(index); }); };
+  drawAgent(index);
+  cards[index].card.scrollIntoView({ block: 'nearest' });
+  $('status').textContent = `${AGENTS[index].name} работает`;
   try {
-    for await (const delta of streamReply(ui.model.value, outgoing, controller.signal)) {
-      message.content += delta.content || '';
-      message.reasoning += delta.reasoning || '';
-      frame ||= requestAnimationFrame(draw);
-    }
-    if (!splitReasoning(message).content) failure = new Error('Модель вернула пустой ответ.');
+    const result = await work({
+      key: keys[index],
+      model: models[index],
+      signal: controller.signal,
+      onReasoning: (chunk) => { agent.reasoning += chunk; redraw(); },
+      onTool: (tool) => { agent.steps.push(describeTool(tool)); agent.reasoning += '\n'; redraw(); },
+      onWait: (seconds) => { waiting = seconds; redraw(); },
+    });
+    agent.status = 'done';
+    return result;
   } catch (error) {
-    failure = error;
-  }
-
-  cancelAnimationFrame(frame);
-  controller = null;
-  ui.send.textContent = 'Отправить';
-  for (const control of [ui.model, ui.newChat, ui.changeKey]) control.disabled = false;
-
-  // Keep whatever arrived, even if the reply was stopped or cut off.
-  if (splitReasoning(message).content) {
-    history.push(message);
-    saveHistory();
-    updateAssistant(node, message);
-  } else {
-    node.remove();
-  }
-  ui.status.textContent = failure ? '' : 'Ответ готов';
-  if (failure) {
-    const stopped = failure.name === 'AbortError';
-    if (!stopped) showChatError(failure.message);
-    else if (history.at(-1)?.role === 'user') showChatError('Ответ остановлен.');
+    agent.status = error.name === 'AbortError' ? 'stopped' : 'error';
+    throw error;
+  } finally {
+    waiting = 0;
+    cancelAnimationFrame(frame);
+    drawAgent(index);
   }
 }
+
+function describeTool(tool) {
+  let args = {};
+  try { args = JSON.parse(tool.arguments); } catch { /* shown without details */ }
+  if (args.query) return `Ищет: ${args.query}`;
+  if (args.pattern) return `Ищет на странице: ${args.pattern}`;
+  if (typeof args.id === 'string') return `Открывает: ${args.id}`;
+  return args.loc === undefined ? 'Открывает страницу из результатов' : 'Читает страницу дальше';
+}
+
+function handOff(index, title, lines) {
+  state.agents[index].handoff = { title, lines: lines.filter(Boolean) };
+  drawAgent(index);
+  cards[index].handoff.scrollIntoView({ block: 'nearest' });
+}
+
+const describeTask = (task) => [
+  `ИНН покупателя: ${task.inn}`,
+  ...task.items.map((item) => `${item.name}: ${item.quantity} ${item.unit} по ${item.price} руб.`),
+  `Итого: ${formatTotal(task.items)}`,
+  task.payment && `Оплата: ${task.payment}`,
+  task.delivery && `Передача: ${task.delivery}`,
+  ...task.special,
+];
+
+const describeBuyer = (buyer) => [
+  buyer.name, buyer.ogrn && `ОГРН ${buyer.ogrn}`, buyer.kpp && `КПП ${buyer.kpp}`,
+  buyer.address, buyer.director && `Руководитель: ${buyer.director}`, buyer.status && `Статус: ${buyer.status}`,
+];
+
+const STAGES = [
+  async () => {
+    const messages = state.messages.map(({ role, content }) => ({ role, content }));
+    const result = await runAgent(0, (options) => runManager({ ...options, messages, task: state.task }));
+    if (result.answer) {
+      state.stage = null;
+      say('assistant', result.answer);
+      return;
+    }
+    state.task = result.task;
+    handOff(0, 'Передал агенту 2', describeTask(result.task));
+    state.stage = 1;
+  },
+  async () => {
+    const { inn } = state.task;
+    if (state.buyer?.inn === inn) {
+      Object.assign(state.agents[1], { status: 'done', reasoning: '', steps: ['Этот ИНН уже найден, повторный поиск не нужен'] });
+    } else {
+      state.buyer = await runAgent(1, (options) => runSearcher({ ...options, inn }));
+    }
+    handOff(1, 'Передал агенту 3', describeBuyer(state.buyer));
+    state.stage = 2;
+  },
+  async () => {
+    const { task, buyer } = state;
+    const terms = await runAgent(2, (options) => runWriter({ ...options, task, buyer }));
+    const contract = { task, buyer, terms, date: new Date().toISOString() };
+    handOff(2, 'Передал вам', ['Договор купли-продажи (оферта)', `Сумма: ${formatTotal(task.items)}`]);
+    state.stage = null;
+    const missing = missingFields({ ...contract, seller });
+    say('assistant', [
+      `Договор-оферта для ${buyer.name} на ${formatTotal(task.items)} готов.`,
+      ...buyer.warnings,
+      missing.length ? `Осталось заполнить: ${missing.join(', ')}.` : '',
+      'Проверьте текст и реквизиты перед отправкой клиенту.',
+    ].filter(Boolean).join('\n'), { contract, url: buyer.url });
+  },
+];
+
+async function run() {
+  controller = new AbortController();
+  $('chat-error').hidden = true;
+  $('send').textContent = 'Стоп';
+  for (const button of $('actions').children) button.disabled = true;
+  let failure = null;
+  try {
+    while (state.stage !== null) {
+      await STAGES[state.stage]();
+      save();
+    }
+  } catch (error) {
+    failure = error.name === 'AbortError' ? 'Работа остановлена.' : `${AGENTS[state.stage].name}: ${error.message}`;
+  }
+  controller = null;
+  save();
+  $('send').textContent = 'Отправить';
+  for (const button of $('actions').children) button.disabled = false;
+  $('status').textContent = failure ? '' : 'Готово';
+  if (failure) showError(failure);
+}
+
+/* ---------- Document ---------- */
+
+function openDocument(contract) {
+  // Seller details are applied on opening, so later corrections reach earlier contracts too.
+  $('document').replaceChildren(buildContract({ ...contract, seller }));
+  $('doc-dialog').showModal();
+  $('doc-dialog').scrollTop = 0;
+}
+
+$('download').addEventListener('click', () => {
+  const link = el('a');
+  link.href = URL.createObjectURL(wordFile($('document').firstChild));
+  link.download = 'Договор-оферта.doc';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+});
+$('print').addEventListener('click', () => window.print());
+$('close-doc').addEventListener('click', () => $('doc-dialog').close());
+
+/* ---------- Setup ---------- */
+
+const keyInputs = [...$('key-form').querySelectorAll('[name=key]')];
+
+function showKeys(error = '') {
+  $('key-form').hidden = false;
+  $('workspace').hidden = true;
+  $('actions').hidden = true;
+  $('cancel-keys').hidden = !models.length;
+  $('forget-keys').hidden = !keys;
+  $('remember').checked = Boolean(localStorage.getItem(STORE.keys));
+  keyInputs.forEach((input, index) => { input.value = keys?.[index] || ''; });
+  $('key-error').textContent = error;
+  $('key-error').hidden = !error;
+}
+
+function showWorkspace() {
+  $('key-form').hidden = true;
+  $('workspace').hidden = false;
+  $('actions').hidden = false;
+  drawAgents();
+  drawChat();
+}
+
+async function connect(candidates) {
+  const lists = await Promise.all(candidates.map((key, index) => listModels(key).catch((error) => {
+    error.message = `${AGENTS[index].name}: ${error.message}`;
+    throw error;
+  })));
+  models = pickModels(lists);
+}
+
+function forgetKeys() {
+  localStorage.removeItem(STORE.keys);
+  sessionStorage.removeItem(STORE.keys);
+}
+
+$('key-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const candidates = keyInputs.map((input) => input.value.trim());
+  const button = $('key-form').querySelector('[type=submit]');
+  button.disabled = true;
+  $('key-error').hidden = true;
+  try {
+    await connect(candidates);
+    keys = candidates;
+    forgetKeys();
+    ($('remember').checked ? localStorage : sessionStorage).setItem(STORE.keys, JSON.stringify(keys));
+    showWorkspace();
+  } catch (error) {
+    $('key-error').textContent = error.message;
+    $('key-error').hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+});
+$('open-keys').addEventListener('click', () => showKeys());
+$('cancel-keys').addEventListener('click', showWorkspace);
+$('forget-keys').addEventListener('click', () => {
+  forgetKeys();
+  keys = null;
+  models = [];
+  showKeys();
+});
+
+$('open-seller').addEventListener('click', () => {
+  for (const field of $('seller-form').querySelectorAll('[name]')) field.value = seller[field.name] || '';
+  $('seller-dialog').showModal();
+});
+$('cancel-seller').addEventListener('click', () => $('seller-dialog').close());
+$('seller-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  seller = Object.fromEntries([...new FormData($('seller-form'))].map(([name, value]) => [name, value.trim()]));
+  write(STORE.seller, seller);
+  $('seller-dialog').close();
+});
+
+/* ---------- Composer and tabs ---------- */
 
 function resizeInput() {
-  ui.input.style.height = 'auto';
-  ui.input.style.height = `${ui.input.scrollHeight + 2}px`;
+  $('input').style.height = 'auto';
+  $('input').style.height = `${$('input').scrollHeight + 2}px`;
 }
 
-/* ---------- Events ---------- */
-
-ui.composer.addEventListener('submit', (event) => {
+$('composer').addEventListener('submit', (event) => {
   event.preventDefault();
   if (controller) {
     controller.abort();
     return;
   }
-  const content = ui.input.value.trim();
+  const content = $('input').value.trim();
   if (!content) return;
-  ui.input.value = '';
+  $('input').value = '';
   resizeInput();
-  history.push({ role: 'user', content });
-  saveHistory();
-  ui.messages.append(messageNode(history.at(-1)));
-  reply();
+  state.agents = freshAgents();
+  state.stage = 0;
+  controller = new AbortController(); // keeps drawChat from reporting unfinished work
+  say('user', content);
+  drawAgents();
+  run();
 });
-
-ui.input.addEventListener('input', resizeInput);
-ui.input.addEventListener('keydown', (event) => {
+$('input').addEventListener('input', resizeInput);
+$('input').addEventListener('keydown', (event) => {
   // On touch screens Enter makes a new line; the button sends.
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing || matchMedia('(pointer: coarse)').matches) return;
   event.preventDefault();
-  if (!controller) ui.composer.requestSubmit();
+  if (!controller) $('composer').requestSubmit();
+});
+$('example').addEventListener('click', () => {
+  $('input').value = EXAMPLE;
+  resizeInput();
+  $('input').focus();
+});
+$('retry').addEventListener('click', () => { if (!controller) run(); });
+$('new-chat').addEventListener('click', () => {
+  if (state.messages.length && !confirm('Начать новый чат? Разговор и договоры в нём будут удалены.')) return;
+  state = freshState();
+  save();
+  drawAgents();
+  drawChat();
 });
 
-ui.retry.addEventListener('click', () => { if (!controller) reply(); });
-ui.model.addEventListener('change', () => localStorage.setItem(MODEL, ui.model.value));
-
-ui.newChat.addEventListener('click', () => {
-  if (history.length && !confirm('Начать новый чат? Текущий разговор будет удалён.')) return;
-  history = [];
-  localStorage.removeItem(HISTORY);
-  renderChat();
-  ui.input.focus();
-});
-
-ui.changeKey.addEventListener('click', () => showView('key'));
-ui.cancelKey.addEventListener('click', () => { ui.key.value = ''; showView('chat'); });
-ui.forgetKey.addEventListener('click', () => {
-  forgetKey();
-  ui.key.value = '';
-  showView('key');
-});
-
-ui.keyForm.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const candidate = ui.key.value.trim();
-  const button = ui.keyForm.querySelector('[type=submit]');
-  if (!candidate) return;
-  button.disabled = true;
-  ui.keyError.hidden = true;
-  try {
-    await connect(candidate);
-    forgetKey();
-    key = candidate;
-    (ui.remember.checked ? localStorage : sessionStorage).setItem(KEY, key);
-    ui.key.value = '';
-    showView('chat');
-  } catch (error) {
-    ui.keyError.textContent = error.message;
-    ui.keyError.hidden = false;
-  } finally {
-    button.disabled = false;
-  }
-});
-
-if (key) {
-  connect(key).then(() => showView('chat'), (error) => {
-    if (error.status === 401) forgetKey();
-    else ui.key.value = key; // lets the person just press "Подключить" again
-    showView('key', error.message);
+for (const tab of $('tabs').children) {
+  tab.addEventListener('click', () => {
+    $('workspace').dataset.tab = tab.dataset.tab;
+    for (const other of $('tabs').children) other.setAttribute('aria-pressed', String(other === tab));
   });
-} else {
-  showView('key');
 }
+
+// The previous version kept a single key and a plain chat.
+if (!keys) {
+  const old = localStorage.getItem('groq-chat:key') || sessionStorage.getItem('groq-chat:key');
+  showKeys();
+  if (old) keyInputs[0].value = old;
+} else {
+  connect(keys).then(showWorkspace, (error) => showKeys(error.message));
+}
+for (const name of ['key', 'model', 'history']) localStorage.removeItem(`groq-chat:${name}`);
